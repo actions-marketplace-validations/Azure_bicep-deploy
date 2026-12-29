@@ -12,6 +12,33 @@ permissions:
   contents: read
 
 jobs:
+  tests-common-consumer:
+    name: Common Package Consumer (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version:
+          - 22
+          - 24
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Validate Packed Common Package
+        run: npm run test:consumer --workspace @azure/bicep-deploy-common
+
   tests-unit:
     name: Unit Tests
     runs-on: ubuntu-latest
@@ -19,11 +46,11 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
         id: setup-node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: npm
@@ -73,11 +100,11 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
         id: setup-node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: npm
@@ -91,7 +118,7 @@ jobs:
           npm run clean:packages
           npm run build:packages
 
-      - uses: azure/login@v3
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -129,16 +156,16 @@ jobs:
     steps:
       - name: Checkout
         id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Setup Node.js
         id: setup-node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .node-version
           cache: npm
 
-      - uses: azure/login@v3
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -184,7 +211,7 @@ jobs:
           [ "${{ steps.test-deployment-create.outputs.intOutput }}" = "42" ] || exit 1
           [ "${{ steps.test-deployment-create.outputs.stringOutput }}" = "hello world" ] || exit 1
 
-      - name: Test Local Action (Stack)
+      - name: Test Stack - Create
         id: test-stack-create
         uses: ./
         with:
@@ -203,3 +230,16 @@ jobs:
         run: |
           [ "${{ steps.test-stack-create.outputs.intOutput }}" = "42" ] || exit 1
           [ "${{ steps.test-stack-create.outputs.stringOutput }}" = "hello world" ] || exit 1
+
+      - name: Test Stack - WhatIf
+        uses: ./
+        with:
+          type: deploymentStack
+          operation: whatIf
+          name: ci-stack-${{ matrix.os }}
+          scope: resourceGroup
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          resource-group-name: azure-bicep-deploy-ci
+          parameters-file: test/files/basic/main.bicepparam
+          action-on-unmanage-resources: delete
+          deny-settings-mode: denyDelete

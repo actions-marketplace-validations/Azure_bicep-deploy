@@ -5,6 +5,7 @@ import {
   azureMock,
   mockDeploymentsOps,
   mockStacksOps,
+  mockStacksWhatIfAtSubscriptionOps,
 } from "./mocks/azureMocks";
 import { mockFile } from "./mocks/fileMocks";
 import { RestError } from "@azure/core-rest-pipeline";
@@ -27,13 +28,44 @@ import {
   DeploymentExtended,
   DeploymentProperties,
   ErrorResponse,
-} from "@azure/arm-resources";
+  WhatIfOperationResult,
+} from "@azure/arm-resourcesdeployments";
 import {
   DeploymentStack,
   DeploymentStackProperties,
+  DeploymentStacksWhatIfResult,
+  DeploymentStacksWhatIfResultProperties,
 } from "@azure/arm-resourcesdeploymentstacks";
 
 const outputSetter = new mockOutputSetter();
+const desiredExternalValue =
+  "before\n::set-output name=externalValue::desired\nexternal marker: desired\nafter";
+const existingExternalValue =
+  "before\n::set-output name=externalValue::existing\nexternal marker: existing\nafter";
+
+function createWhatIfChange(
+  propertyChangeType: "Create" | "Delete",
+  value: string,
+): WhatIfOperationResult {
+  return {
+    changes: [
+      {
+        resourceId:
+          "/subscriptions/mockSub/resourceGroups/mockRg/providers/Microsoft.Storage/storageAccounts/mockStorage",
+        changeType: "Modify",
+        delta: [
+          {
+            path: "tags",
+            propertyChangeType,
+            ...(propertyChangeType === "Create"
+              ? { after: { reviewMarker: value } }
+              : { before: { reviewMarker: value } }),
+          },
+        ],
+      },
+    ],
+  };
+}
 
 describe("deployment execution", () => {
   afterEach(() => {
@@ -98,33 +130,36 @@ describe("deployment execution", () => {
     };
 
     it("deploys", async () => {
-      mockDeploymentsOps.beginCreateOrUpdateAtSubscriptionScopeAndWait!.mockResolvedValue(
+      mockDeploymentsOps.createOrUpdateAtSubscriptionScope!.mockResolvedValue(
         mockReturnPayload,
       );
 
       logger.clear();
       await execute(config, logger, outputSetter, noopCache);
 
-      expect(azureMock.createDeploymentClient).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).toHaveBeenCalledWith(
         config,
+        config.scope,
         logger,
-        scope.subscriptionId,
-        undefined,
       );
+      expect(azureMock.createDeploymentClient).not.toHaveBeenCalled();
       expect(
-        mockDeploymentsOps.beginCreateOrUpdateAtSubscriptionScopeAndWait,
-      ).toHaveBeenCalledWith(config.name, expectedPayload, expect.anything());
-      expect(outputSetter.setOutput).toHaveBeenCalledWith("mockOutput", "foo");
-      expect(outputSetter.setSecret).not.toHaveBeenCalled();
+        mockDeploymentsOps.createOrUpdateAtSubscriptionScope,
+      ).toHaveBeenCalledWith(config.name, expectedPayload);
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: false },
+      );
 
       // Validate expected log sequence
-      const infoLogs = logger.getInfoMessages();
+      const infoLogs = logger.getExternalMessages("repository", "info");
       expect(infoLogs[0]).toContain("Starting deployment create");
       expect(infoLogs[0]).toContain("subscription 'mockSub'");
     });
 
     it("masks secure values", async () => {
-      mockDeploymentsOps.beginCreateOrUpdateAtSubscriptionScopeAndWait!.mockResolvedValue(
+      mockDeploymentsOps.createOrUpdateAtSubscriptionScope!.mockResolvedValue(
         mockReturnPayload,
       );
 
@@ -135,7 +170,11 @@ describe("deployment execution", () => {
         noopCache,
       );
 
-      expect(outputSetter.setSecret).toHaveBeenCalledWith("foo");
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: true },
+      );
     });
 
     it("validates", async () => {
@@ -152,16 +191,18 @@ describe("deployment execution", () => {
         scope.subscriptionId,
         undefined,
       );
+      expect(azureMock.getDeploymentCreateClient).not.toHaveBeenCalled();
       expect(
-        mockDeploymentsOps.beginValidateAtSubscriptionScopeAndWait,
+        mockDeploymentsOps.validateAtSubscriptionScope,
       ).toHaveBeenCalledWith(config.name, expectedPayload);
     });
 
-    it("what-ifs", async () => {
-      mockDeploymentsOps.beginWhatIfAtSubscriptionScopeAndWait!.mockResolvedValue(
-        {},
+    it("logs desired What-If values as remote external output", async () => {
+      mockDeploymentsOps.whatIfAtSubscriptionScope!.mockResolvedValue(
+        createWhatIfChange("Create", desiredExternalValue),
       );
 
+      logger.clear();
       await execute(
         { ...config, operation: "whatIf" },
         logger,
@@ -175,9 +216,32 @@ describe("deployment execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(
-        mockDeploymentsOps.beginWhatIfAtSubscriptionScopeAndWait,
-      ).toHaveBeenCalledWith(config.name, expectedPayload);
+      expect(azureMock.getDeploymentCreateClient).not.toHaveBeenCalled();
+      expect(mockDeploymentsOps.whatIfAtSubscriptionScope).toHaveBeenCalledWith(
+        config.name,
+        expectedPayload,
+      );
+      const externalMessages = logger.getExternalMessages("remote", "info");
+      expect(externalMessages).toHaveLength(1);
+      expect(externalMessages[0]).toContain(desiredExternalValue);
+    });
+
+    it("logs existing removed What-If values as remote external output", async () => {
+      mockDeploymentsOps.whatIfAtSubscriptionScope!.mockResolvedValue(
+        createWhatIfChange("Delete", existingExternalValue),
+      );
+
+      logger.clear();
+      await execute(
+        { ...config, operation: "whatIf" },
+        logger,
+        outputSetter,
+        noopCache,
+      );
+
+      const externalMessages = logger.getExternalMessages("remote", "info");
+      expect(externalMessages).toHaveLength(1);
+      expect(externalMessages[0]).toContain(existingExternalValue);
     });
   });
 
@@ -257,32 +321,30 @@ describe("deployment execution", () => {
     };
 
     it("deploys", async () => {
-      mockDeploymentsOps.beginCreateOrUpdateAndWait!.mockResolvedValue(
-        mockReturnPayload,
-      );
+      mockDeploymentsOps.createOrUpdate!.mockResolvedValue(mockReturnPayload);
 
       await execute(config, logger, outputSetter, noopCache);
 
-      expect(azureMock.createDeploymentClient).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).toHaveBeenCalledWith(
         config,
+        config.scope,
         logger,
-        scope.subscriptionId,
-        undefined,
       );
-      expect(
-        mockDeploymentsOps.beginCreateOrUpdateAndWait,
-      ).toHaveBeenCalledWith(
+      expect(azureMock.createDeploymentClient).not.toHaveBeenCalled();
+      expect(mockDeploymentsOps.createOrUpdate).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
-        expect.anything(),
       );
-      expect(outputSetter.setOutput).toHaveBeenCalledWith("mockOutput", "foo");
-      expect(outputSetter.setSecret).not.toHaveBeenCalled();
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: false },
+      );
     });
 
     it("masks secure values", async () => {
-      mockDeploymentsOps.beginCreateOrUpdateAtSubscriptionScopeAndWait!.mockResolvedValue(
+      mockDeploymentsOps.createOrUpdateAtSubscriptionScope!.mockResolvedValue(
         mockReturnPayload,
       );
 
@@ -293,15 +355,19 @@ describe("deployment execution", () => {
         noopCache,
       );
 
-      expect(outputSetter.setSecret).toHaveBeenCalledWith("foo");
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: true },
+      );
     });
 
     it("handles deploy errors", async () => {
-      mockDeploymentsOps.beginCreateOrUpdateAndWait!.mockRejectedValue(
+      mockDeploymentsOps.createOrUpdate!.mockRejectedValue(
         getMockRestError(mockError),
       );
 
-      const spyLogError = vi.spyOn(logger, "logError");
+      const spyLogExternalOutput = vi.spyOn(logger, "logExternalOutput");
 
       await execute(
         { ...config, operation: "create" },
@@ -310,29 +376,27 @@ describe("deployment execution", () => {
         noopCache,
       );
 
-      expect(azureMock.createDeploymentClient).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).toHaveBeenCalledWith(
         { ...config, operation: "create" },
+        config.scope,
         logger,
-        scope.subscriptionId,
-        undefined,
       );
-      expect(
-        mockDeploymentsOps.beginCreateOrUpdateAndWait,
-      ).toHaveBeenCalledWith(
+      expect(mockDeploymentsOps.createOrUpdate).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
-        expect.anything(),
       );
 
-      expect(spyLogError).toHaveBeenNthCalledWith(
-        1,
-        expect.stringContaining("Request failed. CorrelationId: "),
-      );
-
-      expect(spyLogError).toHaveBeenNthCalledWith(
+      expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
         2,
+        expect.stringContaining("Request failed. CorrelationId: "),
+        { source: "remote", level: "error" },
+      );
+
+      expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
+        3,
         JSON.stringify(mockError, null, 2),
+        { source: "remote", level: "error" },
       );
     });
 
@@ -350,7 +414,8 @@ describe("deployment execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(mockDeploymentsOps.beginValidateAndWait).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).not.toHaveBeenCalled();
+      expect(mockDeploymentsOps.validate).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
@@ -358,11 +423,11 @@ describe("deployment execution", () => {
     });
 
     it("handles validate errors", async () => {
-      mockDeploymentsOps.beginValidateAndWait!.mockRejectedValue(
+      mockDeploymentsOps.validate!.mockRejectedValue(
         getMockRestError(mockError),
       );
 
-      const spyLogError = vi.spyOn(logger, "logError");
+      const spyLogExternalOutput = vi.spyOn(logger, "logExternalOutput");
 
       await execute(
         { ...config, operation: "validate" },
@@ -377,25 +442,28 @@ describe("deployment execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(mockDeploymentsOps.beginValidateAndWait).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).not.toHaveBeenCalled();
+      expect(mockDeploymentsOps.validate).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
       );
 
-      expect(spyLogError).toHaveBeenNthCalledWith(
-        1,
+      expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
+        2,
         expect.stringContaining("Request failed. CorrelationId: "),
+        { source: "remote", level: "error" },
       );
 
-      expect(spyLogError).toHaveBeenNthCalledWith(
-        2,
+      expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
+        3,
         JSON.stringify(mockError, null, 2),
+        { source: "remote", level: "error" },
       );
     });
 
     it("what-ifs", async () => {
-      mockDeploymentsOps.beginWhatIfAndWait!.mockResolvedValue({});
+      mockDeploymentsOps.whatIf!.mockResolvedValue({});
 
       await execute(
         { ...config, operation: "whatIf" },
@@ -410,7 +478,8 @@ describe("deployment execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(mockDeploymentsOps.beginWhatIfAndWait).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).not.toHaveBeenCalled();
+      expect(mockDeploymentsOps.whatIf).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
@@ -418,11 +487,9 @@ describe("deployment execution", () => {
     });
 
     it("handles what-if errors", async () => {
-      mockDeploymentsOps.beginWhatIfAndWait!.mockRejectedValue(
-        getMockRestError(mockError),
-      );
+      mockDeploymentsOps.whatIf!.mockRejectedValue(getMockRestError(mockError));
 
-      const spyLogError = vi.spyOn(logger, "logError");
+      const spyLogExternalOutput = vi.spyOn(logger, "logExternalOutput");
 
       await execute(
         { ...config, operation: "whatIf" },
@@ -437,20 +504,23 @@ describe("deployment execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(mockDeploymentsOps.beginWhatIfAndWait).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).not.toHaveBeenCalled();
+      expect(mockDeploymentsOps.whatIf).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
       );
 
-      expect(spyLogError).toHaveBeenNthCalledWith(
-        1,
+      expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
+        2,
         expect.stringContaining("Request failed. CorrelationId: "),
+        { source: "remote", level: "error" },
       );
 
-      expect(spyLogError).toHaveBeenNthCalledWith(
-        2,
+      expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
+        3,
         JSON.stringify(mockError, null, 2),
+        { source: "remote", level: "error" },
       );
     });
   });
@@ -508,31 +578,33 @@ describe("deployment execution", () => {
     };
 
     it("deploys and logs tenant scope correctly", async () => {
-      mockDeploymentsOps.beginCreateOrUpdateAtTenantScopeAndWait!.mockResolvedValue(
+      mockDeploymentsOps.createOrUpdateAtTenantScope!.mockResolvedValue(
         mockReturnPayload,
       );
 
       logger.clear();
       await execute(config, logger, outputSetter, noopCache);
 
-      expect(azureMock.createDeploymentClient).toHaveBeenCalledWith(
+      expect(azureMock.getDeploymentCreateClient).toHaveBeenCalledWith(
         config,
+        config.scope,
         logger,
-        undefined,
-        undefined,
       );
+      expect(azureMock.createDeploymentClient).not.toHaveBeenCalled();
       expect(
-        mockDeploymentsOps.beginCreateOrUpdateAtTenantScopeAndWait,
-      ).toHaveBeenCalledWith(
-        config.name,
-        { ...expectedPayload, location: config.location },
-        expect.anything(),
+        mockDeploymentsOps.createOrUpdateAtTenantScope,
+      ).toHaveBeenCalledWith(config.name, {
+        ...expectedPayload,
+        location: config.location,
+      });
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: false },
       );
-      expect(outputSetter.setOutput).toHaveBeenCalledWith("mockOutput", "foo");
-      expect(outputSetter.setSecret).not.toHaveBeenCalled();
 
       // Validate expected log sequence - tenant scope has no scopedId
-      const infoLogs = logger.getInfoMessages();
+      const infoLogs = logger.getExternalMessages("repository", "info");
       expect(infoLogs[0]).toContain("Starting deployment create");
       // Tenant scope should show "at tenant scope" without a scopedId in between
       expect(infoLogs[0]).toMatch(/at tenant scope/);
@@ -556,6 +628,7 @@ describe("stack execution", () => {
       scope: scope,
       name: "mockName",
       operation: "create",
+      validationLevel: "providerNoRbac",
       tags: { foo: "bar" },
       denySettings: {
         mode: "denyDelete",
@@ -583,12 +656,31 @@ describe("stack execution", () => {
       mockFile.getTemplateAndParameters.mockResolvedValue(files);
     });
 
+    const expectedWhatIfProperties: DeploymentStacksWhatIfResultProperties = {
+      actionOnUnmanage: config.actionOnUnManage,
+      denySettings: config.denySettings,
+      description: config.description,
+      template: files.templateContents,
+      templateLink: undefined,
+      parameters: files.parametersContents["parameters"],
+      validationLevel: config.validationLevel,
+      deploymentStackResourceId: `/subscriptions/${scope.subscriptionId}/providers/Microsoft.Resources/deploymentStacks/${config.name}`,
+      retentionInterval: "PT3H",
+    };
+
+    const expectedWhatIfPayload: DeploymentStacksWhatIfResult = {
+      location: config.location,
+      properties: expectedWhatIfProperties,
+      tags: config.tags,
+    };
+
     const expectedProperties: DeploymentStackProperties = {
       actionOnUnmanage: config.actionOnUnManage,
       bypassStackOutOfSyncError: config.bypassStackOutOfSyncError,
       denySettings: config.denySettings,
       description: config.description,
       template: files.templateContents,
+      templateLink: undefined,
       parameters: files.parametersContents["parameters"],
     };
 
@@ -596,6 +688,14 @@ describe("stack execution", () => {
       location: config.location,
       properties: expectedProperties,
       tags: config.tags,
+    };
+
+    const expectedValidationPayload: DeploymentStack = {
+      ...expectedPayload,
+      properties: {
+        ...expectedProperties,
+        validationLevel: config.validationLevel,
+      },
     };
 
     const mockReturnPayload: DeploymentStack = {
@@ -607,7 +707,7 @@ describe("stack execution", () => {
     };
 
     it("deploys", async () => {
-      mockStacksOps.beginCreateOrUpdateAtSubscriptionAndWait!.mockResolvedValue(
+      mockStacksOps.createOrUpdateAtSubscription!.mockResolvedValue(
         mockReturnPayload,
       );
 
@@ -620,20 +720,24 @@ describe("stack execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(
-        mockStacksOps.beginCreateOrUpdateAtSubscriptionAndWait,
-      ).toHaveBeenCalledWith(config.name, expectedPayload, expect.anything());
-      expect(outputSetter.setOutput).toHaveBeenCalledWith("mockOutput", "foo");
-      expect(outputSetter.setSecret).not.toHaveBeenCalled();
+      expect(mockStacksOps.createOrUpdateAtSubscription).toHaveBeenCalledWith(
+        config.name,
+        expectedPayload,
+      );
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: false },
+      );
 
       // Validate expected log sequence for stacks
-      const infoLogs = logger.getInfoMessages();
+      const infoLogs = logger.getExternalMessages("repository", "info");
       expect(infoLogs[0]).toContain("Starting deploymentStack create");
       expect(infoLogs[0]).toContain("subscription 'mockSub'");
     });
 
     it("masks secure values", async () => {
-      mockStacksOps.beginCreateOrUpdateAtSubscriptionAndWait!.mockResolvedValue(
+      mockStacksOps.createOrUpdateAtSubscription!.mockResolvedValue(
         mockReturnPayload,
       );
 
@@ -644,7 +748,11 @@ describe("stack execution", () => {
         noopCache,
       );
 
-      expect(outputSetter.setSecret).toHaveBeenCalledWith("foo");
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: true },
+      );
     });
 
     it("validates", async () => {
@@ -661,9 +769,10 @@ describe("stack execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(
-        mockStacksOps.beginValidateStackAtSubscriptionAndWait,
-      ).toHaveBeenCalledWith(config.name, expectedPayload);
+      expect(mockStacksOps.validateStackAtSubscription).toHaveBeenCalledWith(
+        config.name,
+        expectedValidationPayload,
+      );
     });
 
     it("deletes", async () => {
@@ -680,12 +789,67 @@ describe("stack execution", () => {
         scope.subscriptionId,
         undefined,
       );
+      expect(mockStacksOps.deleteAtSubscription).toHaveBeenCalledWith(
+        config.name,
+        {
+          bypassStackOutOfSyncError: true,
+          unmanageActionResources: "delete",
+        },
+      );
+    });
+
+    it("what-ifs", async () => {
+      const mockWhatIfResult: DeploymentStacksWhatIfResult = {
+        properties: {
+          actionOnUnmanage: config.actionOnUnManage,
+          denySettings: config.denySettings,
+          deploymentStackResourceId: `/subscriptions/${scope.subscriptionId}/providers/Microsoft.Resources/deploymentStacks/${config.name}`,
+          retentionInterval: "PT3H",
+          changes: {
+            resourceChanges: [
+              {
+                id: "/subscriptions/mockSub/resourceGroups/mockRg/providers/Microsoft.Storage/storageAccounts/mockStorage",
+                apiVersion: "2023-01-01",
+                changeType: "modify",
+                changeCertainty: "definite",
+                resourceConfigurationChanges: {
+                  delta: [
+                    {
+                      path: "properties.accessTier",
+                      changeType: "modify",
+                      before: "Hot",
+                      after: "Cool",
+                    },
+                  ],
+                },
+              },
+            ],
+            denySettingsChange: {},
+          },
+          diagnostics: [],
+        },
+      };
+
+      mockStacksWhatIfAtSubscriptionOps.createOrUpdate!.mockResolvedValue(
+        mockWhatIfResult,
+      );
+      mockStacksWhatIfAtSubscriptionOps.whatIf!.mockResolvedValue(
+        mockWhatIfResult,
+      );
+
+      await execute(
+        { ...config, operation: "whatIf" },
+        logger,
+        outputSetter,
+        noopCache,
+      );
+
       expect(
-        mockStacksOps.beginDeleteAtSubscriptionAndWait,
-      ).toHaveBeenCalledWith(config.name, {
-        bypassStackOutOfSyncError: true,
-        unmanageActionResources: "delete",
-      });
+        mockStacksWhatIfAtSubscriptionOps.createOrUpdate,
+      ).toHaveBeenCalledWith(expect.any(String), expectedWhatIfPayload);
+      expect(mockStacksWhatIfAtSubscriptionOps.whatIf).toHaveBeenCalledWith(
+        expect.any(String),
+      );
     });
 
     it.each([
@@ -791,7 +955,7 @@ describe("stack execution", () => {
     };
 
     it("deploys", async () => {
-      mockStacksOps.beginCreateOrUpdateAtResourceGroupAndWait!.mockResolvedValue(
+      mockStacksOps.createOrUpdateAtResourceGroup!.mockResolvedValue(
         mockReturnPayload,
       );
 
@@ -803,20 +967,43 @@ describe("stack execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(
-        mockStacksOps.beginCreateOrUpdateAtResourceGroupAndWait,
-      ).toHaveBeenCalledWith(
+      expect(mockStacksOps.createOrUpdateAtResourceGroup).toHaveBeenCalledWith(
         scope.resourceGroup,
         config.name,
         expectedPayload,
-        expect.anything(),
       );
-      expect(outputSetter.setOutput).toHaveBeenCalledWith("mockOutput", "foo");
-      expect(outputSetter.setSecret).not.toHaveBeenCalled();
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: false },
+      );
+    });
+
+    it("handles long-running create failures", async () => {
+      mockStacksOps.createOrUpdateAtResourceGroup!.mockRejectedValueOnce(
+        new Error(
+          "The long-running operation has failed. DeploymentStackDeploymentFailed. One or more resources could not be deployed.",
+        ),
+      );
+      const spySetFailed = vi.spyOn(outputSetter, "setFailed");
+
+      await execute(config, logger, outputSetter, noopCache);
+
+      expect(spySetFailed).toHaveBeenCalledWith(errorMessages.createFailed);
+      expect(logger.getExternalMessages("remote", "error")).toContain(
+        JSON.stringify(
+          {
+            code: "DeploymentStackDeploymentFailed",
+            message: "One or more resources could not be deployed.",
+          },
+          null,
+          2,
+        ),
+      );
     });
 
     it("masks secure values", async () => {
-      mockStacksOps.beginCreateOrUpdateAtSubscriptionAndWait!.mockResolvedValue(
+      mockStacksOps.createOrUpdateAtSubscription!.mockResolvedValue(
         mockReturnPayload,
       );
 
@@ -827,7 +1014,11 @@ describe("stack execution", () => {
         noopCache,
       );
 
-      expect(outputSetter.setSecret).toHaveBeenCalledWith("foo");
+      expect(outputSetter.setOutputVariable).toHaveBeenCalledWith(
+        "mockOutput",
+        "foo",
+        { isSecret: true },
+      );
     });
 
     it("validates", async () => {
@@ -844,9 +1035,39 @@ describe("stack execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(
-        mockStacksOps.beginValidateStackAtResourceGroupAndWait,
-      ).toHaveBeenCalledWith(scope.resourceGroup, config.name, expectedPayload);
+      expect(mockStacksOps.validateStackAtResourceGroup).toHaveBeenCalledWith(
+        scope.resourceGroup,
+        config.name,
+        expectedPayload,
+      );
+    });
+
+    it("handles long-running validation failures", async () => {
+      mockStacksOps.validateStackAtResourceGroup!.mockRejectedValueOnce(
+        new Error(
+          "The long-running operation has failed. InvalidTemplateDeployment. The template deployment is invalid.",
+        ),
+      );
+      const spySetFailed = vi.spyOn(outputSetter, "setFailed");
+
+      await execute(
+        { ...config, operation: "validate" },
+        logger,
+        outputSetter,
+        noopCache,
+      );
+
+      expect(spySetFailed).toHaveBeenCalledWith(errorMessages.validationFailed);
+      expect(logger.getExternalMessages("remote", "error")).toContain(
+        JSON.stringify(
+          {
+            code: "InvalidTemplateDeployment",
+            message: "The template deployment is invalid.",
+          },
+          null,
+          2,
+        ),
+      );
     });
 
     it("deletes", async () => {
@@ -863,12 +1084,14 @@ describe("stack execution", () => {
         scope.subscriptionId,
         undefined,
       );
-      expect(
-        mockStacksOps.beginDeleteAtResourceGroupAndWait,
-      ).toHaveBeenCalledWith(scope.resourceGroup, config.name, {
-        bypassStackOutOfSyncError: true,
-        unmanageActionResources: "delete",
-      });
+      expect(mockStacksOps.deleteAtResourceGroup).toHaveBeenCalledWith(
+        scope.resourceGroup,
+        config.name,
+        {
+          bypassStackOutOfSyncError: true,
+          unmanageActionResources: "delete",
+        },
+      );
     });
   });
 });
@@ -908,9 +1131,7 @@ describe("custom error messages", () => {
       message: "Validation failed",
     };
 
-    mockDeploymentsOps.beginValidateAndWait!.mockRejectedValue(
-      getMockRestError(mockError),
-    );
+    mockDeploymentsOps.validate!.mockRejectedValue(getMockRestError(mockError));
 
     const spySetFailed = vi.spyOn(outputSetter, "setFailed");
 
@@ -932,9 +1153,7 @@ describe("custom error messages", () => {
       message: "What-if operation failed",
     };
 
-    mockDeploymentsOps.beginWhatIfAndWait!.mockRejectedValue(
-      getMockRestError(mockError),
-    );
+    mockDeploymentsOps.whatIf!.mockRejectedValue(getMockRestError(mockError));
 
     const spySetFailed = vi.spyOn(outputSetter, "setFailed");
 
@@ -955,20 +1174,21 @@ describe("custom error messages", () => {
   it("uses custom correlation error message when provided", async () => {
     const mockError = { code: "DeploymentFailed", message: "Deploy failed" };
 
-    mockDeploymentsOps.beginCreateOrUpdateAndWait!.mockRejectedValue(
+    mockDeploymentsOps.createOrUpdate!.mockRejectedValue(
       getMockRestError(mockError),
     );
 
-    const spyLogError = vi.spyOn(logger, "logError");
+    const spyLogExternalOutput = vi.spyOn(logger, "logExternalOutput");
 
     await execute(config, logger, outputSetter, noopCache, {
       requestFailedCorrelation: (id: string) =>
         `Request failed with correlation ID: ${id}`,
     });
 
-    expect(spyLogError).toHaveBeenNthCalledWith(
-      1,
+    expect(spyLogExternalOutput).toHaveBeenNthCalledWith(
+      2,
       expect.stringContaining("Request failed with correlation ID: "),
+      { source: "remote", level: "error" },
     );
   });
 });
@@ -1005,7 +1225,7 @@ describe("custom logging messages", () => {
   it("uses custom diagnostics message when provided", async () => {
     const spyLogInfo = vi.spyOn(logger, "logInfo");
 
-    mockDeploymentsOps.beginValidateAndWait!.mockResolvedValue({
+    mockDeploymentsOps.validate!.mockResolvedValue({
       properties: {
         diagnostics: [
           {
@@ -1039,6 +1259,7 @@ function getMockRestError(errorResponse: ErrorResponse) {
           : undefined,
     },
   } as RestError["response"];
+  restError.details = { error: errorResponse };
 
   return restError;
 }

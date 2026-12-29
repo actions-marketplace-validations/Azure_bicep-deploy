@@ -3,15 +3,11 @@
 import { DeploymentsConfig } from "./config";
 import { ParsedFiles } from "./file";
 import { Logger } from "./logging";
+import { getDeploymentCreateClient } from "./azure";
 
-import {
-  defaultName,
-  getDeploymentClient,
-  getCreateOperationOptions,
-  requireLocation,
-} from "./utils";
+import { defaultName, getDeploymentClient, requireLocation } from "./utils";
 
-import { Deployment } from "@azure/arm-resources";
+import { Deployment } from "@azure/arm-resourcesdeployments";
 
 export async function deploymentCreate(
   config: DeploymentsConfig,
@@ -20,45 +16,35 @@ export async function deploymentCreate(
 ) {
   const name = config.name ?? defaultName;
   const scope = config.scope;
-  const client = getDeploymentClient(config, scope, logger);
+  const client = getDeploymentCreateClient(config, scope, logger);
   const deployment = createDeploymentDefinition(config, files);
 
   switch (scope.type) {
     case "resourceGroup":
-      return await client.deployments.beginCreateOrUpdateAndWait(
+      return await client.deployments.createOrUpdate(
         scope.resourceGroup,
         name,
         deployment,
-        getCreateOperationOptions(),
       );
     case "subscription":
-      return await client.deployments.beginCreateOrUpdateAtSubscriptionScopeAndWait(
-        name,
-        {
-          ...deployment,
-          location: requireLocation(config),
-        },
-        getCreateOperationOptions(),
-      );
+      return await client.deployments.createOrUpdateAtSubscriptionScope(name, {
+        ...deployment,
+        location: requireLocation(config),
+      });
     case "managementGroup":
-      return await client.deployments.beginCreateOrUpdateAtManagementGroupScopeAndWait(
+      return await client.deployments.createOrUpdateAtManagementGroupScope(
         scope.managementGroup,
         name,
         {
           ...deployment,
           location: requireLocation(config),
         },
-        getCreateOperationOptions(),
       );
     case "tenant":
-      return await client.deployments.beginCreateOrUpdateAtTenantScopeAndWait(
-        name,
-        {
-          ...deployment,
-          location: requireLocation(config),
-        },
-        getCreateOperationOptions(),
-      );
+      return await client.deployments.createOrUpdateAtTenantScope(name, {
+        ...deployment,
+        location: requireLocation(config),
+      });
   }
 }
 
@@ -74,21 +60,18 @@ export async function deploymentValidate(
 
   switch (scope.type) {
     case "resourceGroup":
-      return await client.deployments.beginValidateAndWait(
+      return await client.deployments.validate(
         scope.resourceGroup,
         name,
         deployment,
       );
     case "subscription":
-      return await client.deployments.beginValidateAtSubscriptionScopeAndWait(
-        name,
-        {
-          ...deployment,
-          location: requireLocation(config),
-        },
-      );
+      return await client.deployments.validateAtSubscriptionScope(name, {
+        ...deployment,
+        location: requireLocation(config),
+      });
     case "managementGroup":
-      return await client.deployments.beginValidateAtManagementGroupScopeAndWait(
+      return await client.deployments.validateAtManagementGroupScope(
         scope.managementGroup,
         name,
         {
@@ -97,7 +80,7 @@ export async function deploymentValidate(
         },
       );
     case "tenant":
-      await client.deployments.beginValidateAtTenantScopeAndWait(name, {
+      await client.deployments.validateAtTenantScope(name, {
         ...deployment,
         location: requireLocation(config),
       });
@@ -116,13 +99,13 @@ export async function deploymentWhatIf(
 
   switch (scope.type) {
     case "resourceGroup":
-      return await client.deployments.beginWhatIfAndWait(
+      return await client.deployments.whatIf(
         scope.resourceGroup,
         deploymentName,
         deployment,
       );
     case "subscription":
-      return await client.deployments.beginWhatIfAtSubscriptionScopeAndWait(
+      return await client.deployments.whatIfAtSubscriptionScope(
         deploymentName,
         {
           ...deployment,
@@ -130,7 +113,7 @@ export async function deploymentWhatIf(
         },
       );
     case "managementGroup":
-      return await client.deployments.beginWhatIfAtManagementGroupScopeAndWait(
+      return await client.deployments.whatIfAtManagementGroupScope(
         scope.managementGroup,
         deploymentName,
         {
@@ -139,13 +122,10 @@ export async function deploymentWhatIf(
         },
       );
     case "tenant":
-      return await client.deployments.beginWhatIfAtTenantScopeAndWait(
-        deploymentName,
-        {
-          ...deployment,
-          location: requireLocation(config),
-        },
-      );
+      return await client.deployments.whatIfAtTenantScope(deploymentName, {
+        ...deployment,
+        location: requireLocation(config),
+      });
   }
 }
 

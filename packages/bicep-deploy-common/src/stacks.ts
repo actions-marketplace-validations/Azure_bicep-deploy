@@ -7,11 +7,18 @@ import { Logger } from "./logging";
 import {
   defaultName,
   getStacksClient,
-  getCreateOperationOptions,
+  getDeploymentStackResourceId,
   requireLocation,
 } from "./utils";
 
-import { DeploymentStack } from "@azure/arm-resourcesdeploymentstacks";
+import {
+  DeploymentStack,
+  DeploymentStacksWhatIfResult,
+} from "@azure/arm-resourcesdeploymentstacks";
+
+// The retention interval for what-if results is required by the service.
+// Since we only need the result for the lifetime of this operation, we use the minimum allowed value.
+const whatIfRetentionInterval = "PT3H";
 
 export async function stackCreate(
   config: DeploymentStackConfig,
@@ -25,30 +32,24 @@ export async function stackCreate(
 
   switch (scope.type) {
     case "resourceGroup":
-      return await client.deploymentStacks.beginCreateOrUpdateAtResourceGroupAndWait(
+      return await client.deploymentStacks.createOrUpdateAtResourceGroup(
         scope.resourceGroup,
         name,
         stack,
-        getCreateOperationOptions(),
       );
     case "subscription":
-      return await client.deploymentStacks.beginCreateOrUpdateAtSubscriptionAndWait(
-        name,
-        {
-          ...stack,
-          location: requireLocation(config),
-        },
-        getCreateOperationOptions(),
-      );
+      return await client.deploymentStacks.createOrUpdateAtSubscription(name, {
+        ...stack,
+        location: requireLocation(config),
+      });
     case "managementGroup":
-      return await client.deploymentStacks.beginCreateOrUpdateAtManagementGroupAndWait(
+      return await client.deploymentStacks.createOrUpdateAtManagementGroup(
         scope.managementGroup,
         name,
         {
           ...stack,
           location: requireLocation(config),
         },
-        getCreateOperationOptions(),
       );
   }
 }
@@ -61,31 +62,83 @@ export async function stackValidate(
   const name = config.name ?? defaultName;
   const scope = config.scope;
   const client = getStacksClient(config, scope, logger);
-  const stack = createStackDefinition(config, files);
+  const stack = createStackDefinition(config, files, config.validationLevel);
 
   switch (scope.type) {
     case "resourceGroup":
-      return await client.deploymentStacks.beginValidateStackAtResourceGroupAndWait(
+      return await client.deploymentStacks.validateStackAtResourceGroup(
         scope.resourceGroup,
         name,
         stack,
       );
     case "subscription":
-      return await client.deploymentStacks.beginValidateStackAtSubscriptionAndWait(
-        name,
-        {
-          ...stack,
-          location: requireLocation(config),
-        },
-      );
+      return await client.deploymentStacks.validateStackAtSubscription(name, {
+        ...stack,
+        location: requireLocation(config),
+      });
     case "managementGroup":
-      return await client.deploymentStacks.beginValidateStackAtManagementGroupAndWait(
+      return await client.deploymentStacks.validateStackAtManagementGroup(
         scope.managementGroup,
         name,
         {
           ...stack,
           location: requireLocation(config),
         },
+      );
+  }
+}
+
+export async function stackWhatIf(
+  config: DeploymentStackConfig,
+  files: ParsedFiles,
+  logger: Logger,
+) {
+  const stackName = config.name ?? defaultName;
+  const epochSeconds = Math.floor(Date.now() / 1000);
+  const resultsName = `${stackName}-${epochSeconds}`;
+  const scope = config.scope;
+  const client = getStacksClient(config, scope, logger);
+  const deploymentStackResourceId = getDeploymentStackResourceId(config);
+  const whatIfResult = createStackWhatIfDefinition(
+    config,
+    files,
+    deploymentStackResourceId,
+  );
+
+  switch (scope.type) {
+    case "resourceGroup":
+      await client.deploymentStacksWhatIfResultsAtResourceGroup.createOrUpdate(
+        scope.resourceGroup,
+        resultsName,
+        whatIfResult,
+      );
+      return await client.deploymentStacksWhatIfResultsAtResourceGroup.whatIf(
+        scope.resourceGroup,
+        resultsName,
+      );
+    case "subscription":
+      await client.deploymentStacksWhatIfResultsAtSubscription.createOrUpdate(
+        resultsName,
+        {
+          ...whatIfResult,
+          location: requireLocation(config),
+        },
+      );
+      return await client.deploymentStacksWhatIfResultsAtSubscription.whatIf(
+        resultsName,
+      );
+    case "managementGroup":
+      await client.deploymentStacksWhatIfResultsAtManagementGroup.createOrUpdate(
+        scope.managementGroup,
+        resultsName,
+        {
+          ...whatIfResult,
+          location: requireLocation(config),
+        },
+      );
+      return await client.deploymentStacksWhatIfResultsAtManagementGroup.whatIf(
+        scope.managementGroup,
+        resultsName,
       );
   }
 }
@@ -101,18 +154,18 @@ export async function stackDelete(
 
   switch (scope.type) {
     case "resourceGroup":
-      return await client.deploymentStacks.beginDeleteAtResourceGroupAndWait(
+      return await client.deploymentStacks.deleteAtResourceGroup(
         scope.resourceGroup,
         name,
         deletionOptions,
       );
     case "subscription":
-      return await client.deploymentStacks.beginDeleteAtSubscriptionAndWait(
+      return await client.deploymentStacks.deleteAtSubscription(
         name,
         deletionOptions,
       );
     case "managementGroup":
-      return await client.deploymentStacks.beginDeleteAtManagementGroupAndWait(
+      return await client.deploymentStacks.deleteAtManagementGroup(
         scope.managementGroup,
         name,
         deletionOptions,
@@ -123,6 +176,7 @@ export async function stackDelete(
 function createStackDefinition(
   config: DeploymentStackConfig,
   files: ParsedFiles,
+  validationLevel?: DeploymentStackConfig["validationLevel"],
 ): DeploymentStack {
   const { templateContents, templateSpecId, parametersContents } = files;
 
@@ -138,7 +192,35 @@ function createStackDefinition(
       description: config.description,
       actionOnUnmanage: config.actionOnUnManage,
       denySettings: config.denySettings,
+      ...(validationLevel ? { validationLevel } : {}),
       bypassStackOutOfSyncError: config.bypassStackOutOfSyncError,
+    },
+    tags: config.tags,
+  };
+}
+
+function createStackWhatIfDefinition(
+  config: DeploymentStackConfig,
+  files: ParsedFiles,
+  deploymentStackResourceId: string,
+): DeploymentStacksWhatIfResult {
+  const { templateContents, templateSpecId, parametersContents } = files;
+
+  return {
+    properties: {
+      template: templateContents,
+      templateLink: templateSpecId
+        ? {
+            id: templateSpecId,
+          }
+        : undefined,
+      parameters: parametersContents["parameters"],
+      description: config.description,
+      actionOnUnmanage: config.actionOnUnManage,
+      denySettings: config.denySettings,
+      deploymentStackResourceId: deploymentStackResourceId,
+      retentionInterval: whatIfRetentionInterval,
+      validationLevel: config.validationLevel,
     },
     tags: config.tags,
   };

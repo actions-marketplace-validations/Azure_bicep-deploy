@@ -59,6 +59,7 @@ type CommonConfig = {
   location?: string;
   tags?: Record<string, string>;
   maskedOutputs?: string[];
+  validationLevel?: "provider" | "template" | "providerNoRbac";
   environment:
     | "azureCloud"
     | "azureChinaCloud"
@@ -86,12 +87,11 @@ export type DeploymentsConfig = CommonConfig & {
   whatIf: {
     excludeChangeTypes?: WhatIfChangeType[];
   };
-  validationLevel?: "provider" | "template" | "providerNoRbac";
 };
 
 export type DeploymentStackConfig = CommonConfig & {
   type: "deploymentStack";
-  operation: "create" | "delete" | "validate";
+  operation: "create" | "delete" | "validate" | "whatIf";
   scope: ManagementGroupScope | SubscriptionScope | ResourceGroupScope;
   description?: string;
   actionOnUnManage: {
@@ -220,7 +220,12 @@ export function parseConfig(
         environment: environment,
         operation: getRequiredEnumInput(
           inputParameterNames.operation,
-          ["create", "validate", "delete"],
+          ["create", "validate", "delete", "whatIf"],
+          inputReader,
+        ),
+        validationLevel: getOptionalEnumInput(
+          inputParameterNames.validationLevel,
+          ["provider", "template", "providerNoRbac"],
           inputReader,
         ),
         scope: parseDeploymentStackScope(inputReader, inputParameterNames),

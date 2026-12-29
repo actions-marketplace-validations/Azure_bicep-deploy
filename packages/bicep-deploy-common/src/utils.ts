@@ -3,13 +3,18 @@
 
 import {
   DeployConfig,
+  DeploymentStackConfig,
   ManagementGroupScope,
   ResourceGroupScope,
   ScopeType,
   SubscriptionScope,
   TenantScope,
 } from "./config";
-import { createDeploymentClient, createStacksClient } from "./azure";
+import {
+  createDeploymentClient,
+  createStacksClient,
+  CustomPollingError,
+} from "./azure";
 import { errorMessages } from "./errorMessages";
 import { loggingMessages } from "./loggingMessages";
 
@@ -17,9 +22,8 @@ import {
   CloudError,
   DeploymentDiagnosticsDefinition,
   ErrorResponse,
-} from "@azure/arm-resources";
-import { OperationOptions } from "@azure/core-client";
-import { isRestError, PipelineResponse } from "@azure/core-rest-pipeline";
+} from "@azure/arm-resourcesdeployments";
+import { isRestError } from "@azure/core-rest-pipeline";
 
 import { Logger } from "./logging";
 import { ParsedFiles } from "./file";
@@ -74,33 +78,6 @@ export function getStacksClient(
   return createStacksClient(config, logger, subscriptionId, tenantId);
 }
 
-// workaround until we're able to pick up https://github.com/Azure/azure-sdk-for-js/pull/25500
-export function getCreateOperationOptions(): OperationOptions {
-  return {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    onResponse: (rawResponse, flatResponse: any) => {
-      if (
-        flatResponse &&
-        flatResponse.error &&
-        flatResponse.error.code &&
-        flatResponse.error.message
-      ) {
-        throw new CustomPollingError(flatResponse, rawResponse);
-      }
-    },
-  };
-}
-
-// workaround until we're able to pick up https://github.com/Azure/azure-sdk-for-js/pull/25500
-export class CustomPollingError {
-  response: PipelineResponse;
-  details: CloudError;
-  constructor(details: CloudError, response: PipelineResponse) {
-    this.details = details;
-    this.response = response;
-  }
-}
-
 export function requireLocation(config: DeployConfig) {
   // this just exists to make typescript's validation happy.
   // it should only be called in places where we've already validated the location is set.
@@ -109,6 +86,20 @@ export function requireLocation(config: DeployConfig) {
   }
 
   return config.location;
+}
+
+export function getDeploymentStackResourceId(
+  config: DeploymentStackConfig,
+): string {
+  const name = config.name ?? defaultName;
+  switch (config.scope.type) {
+    case "resourceGroup":
+      return `/subscriptions/${config.scope.subscriptionId}/resourceGroups/${config.scope.resourceGroup}/providers/Microsoft.Resources/deploymentStacks/${name}`;
+    case "subscription":
+      return `/subscriptions/${config.scope.subscriptionId}/providers/Microsoft.Resources/deploymentStacks/${name}`;
+    case "managementGroup":
+      return `/providers/Microsoft.Management/managementGroups/${config.scope.managementGroup}/providers/Microsoft.Resources/deploymentStacks/${name}`;
+  }
 }
 
 export function logDiagnostics(
@@ -125,13 +116,22 @@ export function logDiagnostics(
     const message = `[${diagnostic.level}] ${diagnostic.code}: ${diagnostic.message}`;
     switch (diagnostic.level.toLowerCase()) {
       case "error":
-        logger.logError(message);
+        logger.logExternalOutput(message, {
+          source: "remote",
+          level: "error",
+        });
         break;
       case "warning":
-        logger.logWarning(message);
+        logger.logExternalOutput(message, {
+          source: "remote",
+          level: "warning",
+        });
         break;
       default:
-        logger.logInfo(message);
+        logger.logExternalOutput(message, {
+          source: "remote",
+          level: "info",
+        });
         break;
     }
   }
@@ -192,11 +192,12 @@ export async function tryWithErrorHandling<T>(
       const correlationId = ex.response?.headers.get(
         "x-ms-correlation-request-id",
       );
-      logger.logError(
+      logger.logExternalOutput(
         errorMessages.requestFailedCorrelation(correlationId ?? "unknown"),
+        { source: "remote", level: "error" },
       );
 
-      const { error } = ex.details as CloudError;
+      const error = (ex.details as CloudError | undefined)?.error;
       if (error) {
         onError(error);
         return;
@@ -207,8 +208,9 @@ export async function tryWithErrorHandling<T>(
       const correlationId = ex.response?.headers.get(
         "x-ms-correlation-request-id",
       );
-      logger.logError(
+      logger.logExternalOutput(
         loggingMessages.requestFailedCorrelation(correlationId ?? null),
+        { source: "remote", level: "error" },
       );
 
       const { error } = ex.details;
@@ -218,6 +220,33 @@ export async function tryWithErrorHandling<T>(
       }
     }
 
+    const longRunningOperationError = getLongRunningOperationError(ex);
+    if (longRunningOperationError) {
+      onError(longRunningOperationError);
+      return;
+    }
+
     throw ex;
   }
+}
+
+function getLongRunningOperationError(
+  error: unknown,
+): ErrorResponse | undefined {
+  if (!(error instanceof Error)) {
+    return undefined;
+  }
+
+  const match =
+    /^The long-running operation has failed(?:\. ([^.]+)\. ([\s\S]*))?$/u.exec(
+      error.message,
+    );
+  if (!match) {
+    return undefined;
+  }
+
+  return {
+    code: match[1],
+    message: match[2] ?? error.message,
+  };
 }

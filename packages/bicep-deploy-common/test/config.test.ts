@@ -72,12 +72,12 @@ describe("input validation", () => {
 
   it("requires valid operation for deploymentStacks", async () => {
     configureGetInputMock(
-      { type: "deploymentStack", operation: "whatIf" },
+      { type: "deploymentStack", operation: "foo" },
       inputReader,
     );
 
     expect(() => parseConfig(inputReader, inputParameterNames)).toThrow(
-      "Input 'operation' must be one of the following values: 'create', 'validate', 'delete'",
+      "Input 'operation' must be one of the following values: 'create', 'validate', 'delete', 'whatIf'",
     );
   });
 
@@ -222,6 +222,26 @@ describe("input validation", () => {
         scope: "resourceGroup",
         subscriptionId: "foo",
         resourceGroupName: "mockRg",
+        "validation-level": "blah",
+      },
+      inputReader,
+    );
+
+    expect(() => parseConfig(inputReader, inputParameterNames)).toThrow(
+      "Input 'validation-level' must be one of the following values: 'provider', 'template', 'providerNoRbac'",
+    );
+  });
+
+  it("validates validation-level inputs for deploymentStack", async () => {
+    configureGetInputMock(
+      {
+        type: "deploymentStack",
+        operation: "whatIf",
+        scope: "resourceGroup",
+        subscriptionId: "foo",
+        resourceGroupName: "mockRg",
+        "action-on-unmanage-resources": "detach",
+        "deny-settings-mode": "none",
         "validation-level": "blah",
       },
       inputReader,
@@ -499,6 +519,29 @@ describe("input parsing", () => {
       bypassStackOutOfSyncError: true,
       environment: "azureUSGovernment",
     });
+  });
+
+  it("parses deployment stacks whatIf operation", async () => {
+    configureGetInputMock(
+      {
+        type: "deploymentStack",
+        name: "mockName",
+        operation: "whatIf",
+        scope: "resourceGroup",
+        subscriptionId: "mockSub",
+        resourceGroupName: "mockRg",
+        "template-file": "/path/to/mockTemplateFile",
+        "action-on-unmanage-resources": "delete",
+        "deny-settings-mode": "none",
+        "validation-level": "providerNoRbac",
+      },
+      inputReader,
+    );
+
+    const config = parseConfig(inputReader, inputParameterNames);
+
+    expect(config.operation).toBe("whatIf");
+    expect(config.validationLevel).toBe("providerNoRbac");
   });
 
   it("supports YAML syntax for parameters", async () => {

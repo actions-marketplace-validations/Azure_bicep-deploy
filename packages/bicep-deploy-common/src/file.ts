@@ -5,10 +5,16 @@ import fsSync from "fs";
 import * as path from "path";
 import * as os from "os";
 import { parse as parseJsonc } from "jsonc-parser";
-import { Bicep, CompileResponseDiagnostic } from "@azure/bicep-rpc-client";
+import {
+  Bicep,
+  CompileResponseDiagnostic,
+  resolveConfigChain,
+  SemanticVersion,
+  selectHighestSatisfyingVersion,
+} from "@azure/bicep-rpc-client";
 
 import { FileConfig } from "./config";
-import { Logger } from "./logging";
+import { ExternalOutputSource, Logger } from "./logging";
 import { errorMessages } from "./errorMessages";
 import { loggingMessages } from "./loggingMessages";
 
@@ -25,9 +31,90 @@ export interface BicepCache {
   save(installedPath: string, version: string): Promise<string>;
 }
 
-async function resolveVersion(bicepVersion?: string): Promise<string> {
+async function resolveVersion(
+  logger: Logger,
+  bicepVersion?: string,
+  sourceFilePath?: string,
+): Promise<{ version: string; source: ExternalOutputSource }> {
+  const configChain = sourceFilePath
+    ? await resolveConfigChain(sourceFilePath)
+    : {};
+  const { bicepVersionRange, declaringConfigPath } = configChain;
+
   if (bicepVersion) {
-    return bicepVersion;
+    // An explicit task/action input is honored unless it conflicts with a "bicep.version"
+    // constraint declared in the repo's own bicepconfig.json chain, in which case we fail loudly
+    // rather than silently pick one source over the other.
+    if (bicepVersionRange && declaringConfigPath) {
+      const parsedRequestedVersion = SemanticVersion.tryParse(bicepVersion);
+      if (!parsedRequestedVersion) {
+        logger.logExternalOutput(
+          loggingMessages.bicepVersionConstraintCouldNotBeChecked(
+            bicepVersion,
+            bicepVersionRange.toString(),
+            declaringConfigPath,
+          ),
+          { source: "repository", level: "warning" },
+        );
+      } else if (!bicepVersionRange.isSatisfiedBy(parsedRequestedVersion)) {
+        throw new Error(
+          errorMessages.bicepVersionConflictsWithConfigChain(
+            bicepVersion,
+            bicepVersionRange.toString(),
+            declaringConfigPath,
+          ),
+        );
+      }
+    }
+
+    return { version: bicepVersion, source: "repository" };
+  }
+
+  if (bicepVersionRange && declaringConfigPath) {
+    // An exact pin (e.g. "1.2.3") already identifies a single installable version - there's no
+    // need to cross-reference it against the published release list, which only covers the most
+    // recent releases and would otherwise wrongly reject older-but-still-downloadable pins. Only
+    // a genuine range (e.g. ">=1.2.0, <1.3.0") needs the release list, since resolving it requires
+    // knowing which concrete releases actually exist.
+    if (bicepVersionRange.isExactVersion) {
+      const exactVersion = bicepVersionRange.lowerBound!.version.toString();
+
+      logger.logExternalOutput(
+        loggingMessages.bicepVersionResolvedFromConfigChain(
+          exactVersion,
+          bicepVersionRange.toString(),
+          declaringConfigPath,
+        ),
+        { source: "repository", level: "info" },
+      );
+
+      return { version: exactVersion, source: "repository" };
+    }
+
+    const availableVersions = await Bicep.listReleases();
+    const selectedVersion = selectHighestSatisfyingVersion(
+      bicepVersionRange,
+      availableVersions,
+    );
+    if (!selectedVersion) {
+      throw new Error(
+        errorMessages.noReleaseSatisfiesBicepVersionConstraint(
+          bicepVersionRange.toString(),
+          declaringConfigPath,
+        ),
+      );
+    }
+
+    logger.logExternalOutput(
+      loggingMessages.bicepVersionResolvedFromConfigChain(
+        selectedVersion,
+        bicepVersionRange.toString(),
+        declaringConfigPath,
+      ),
+      { source: "repository", level: "info" },
+    );
+
+    return { version: selectedVersion, source: "repository" };
   }
 
   // Bicep.getDownloadUrl() calls the lightweight https://downloads.bicep.azure.com/releases/latest
@@ -41,23 +128,31 @@ async function resolveVersion(bicepVersion?: string): Promise<string> {
     throw new Error(errorMessages.failedToResolveBicepVersion(url));
   }
 
-  return versionMatch.groups.version;
+  return { version: versionMatch.groups.version, source: "remote" };
 }
 
 async function installBicep(
   cache: BicepCache,
   logger: Logger,
   bicepVersion?: string,
+  sourceFilePath?: string,
 ) {
-  const resolvedVersion = await resolveVersion(bicepVersion);
+  const { version: resolvedVersion, source: versionSource } =
+    await resolveVersion(logger, bicepVersion, sourceFilePath);
 
   const cached = await cache.find(resolvedVersion);
   if (cached) {
-    logger.logInfo(loggingMessages.bicepCacheHit(resolvedVersion, cached));
+    logger.logExternalOutput(
+      loggingMessages.bicepCacheHit(resolvedVersion, cached),
+      { source: versionSource, level: "info" },
+    );
     return cached;
   }
 
-  logger.logInfo(loggingMessages.bicepDownloading(resolvedVersion));
+  logger.logExternalOutput(loggingMessages.bicepDownloading(resolvedVersion), {
+    source: versionSource,
+    level: "info",
+  });
   const bicepTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "bicep-"));
   const bicepPath = await Bicep.install(bicepTmpDir, resolvedVersion);
 
@@ -77,7 +172,12 @@ async function compileBicepParams(
   parameters?: Record<string, unknown>,
   bicepVersion?: string,
 ) {
-  const bicepPath = await installBicep(cache, logger, bicepVersion);
+  const bicepPath = await installBicep(
+    cache,
+    logger,
+    bicepVersion,
+    paramFilePath,
+  );
 
   const result = await withBicep(bicepPath, bicep =>
     bicep.compileParams({
@@ -105,7 +205,12 @@ async function compileBicep(
   cache: BicepCache,
   bicepVersion?: string,
 ) {
-  const bicepPath = await installBicep(cache, logger, bicepVersion);
+  const bicepPath = await installBicep(
+    cache,
+    logger,
+    bicepVersion,
+    templateFilePath,
+  );
 
   const result = await withBicep(bicepPath, bicep =>
     bicep.compile({
@@ -132,7 +237,10 @@ export async function getJsonParameters(config: FileConfig, logger: Logger) {
 
   let contents;
   if (parametersFile) {
-    logger.logInfo(loggingMessages.usingParametersFile(parametersFile));
+    logger.logExternalOutput(
+      loggingMessages.usingParametersFile(parametersFile),
+      { source: "repository", level: "info" },
+    );
     if (!fsSync.existsSync(parametersFile)) {
       throw new Error(errorMessages.parametersFileNotFound(parametersFile));
     }
@@ -166,7 +274,10 @@ export async function getTemplateAndParameters(
     path.extname(parametersFile).toLowerCase() === ".bicepparam"
   ) {
     // .bicepparam includes template reference, so only log parameters file
-    logger.logInfo(loggingMessages.usingParametersFile(parametersFile));
+    logger.logExternalOutput(
+      loggingMessages.usingParametersFile(parametersFile),
+      { source: "repository", level: "info" },
+    );
     return parse(
       await compileBicepParams(
         parametersFile,
@@ -185,7 +296,10 @@ export async function getTemplateAndParameters(
   const parameters = await getJsonParameters(config, logger);
 
   if (templateFile && path.extname(templateFile).toLowerCase() === ".bicep") {
-    logger.logInfo(loggingMessages.usingTemplateFile(templateFile));
+    logger.logExternalOutput(loggingMessages.usingTemplateFile(templateFile), {
+      source: "repository",
+      level: "info",
+    });
     const { template } = await compileBicep(
       templateFile,
       logger,
@@ -204,7 +318,10 @@ export async function getTemplateAndParameters(
     throw new Error(errorMessages.templateFileRequired);
   }
 
-  logger.logInfo(loggingMessages.usingTemplateFile(templateFile));
+  logger.logExternalOutput(loggingMessages.usingTemplateFile(templateFile), {
+    source: "repository",
+    level: "info",
+  });
   const template = await fs.readFile(templateFile, "utf8");
 
   return parse({ template, parameters });
@@ -249,8 +366,20 @@ function logDiagnostics(
 ) {
   for (const diag of diagnostics) {
     const message = `${diag.source}(${diag.range.start.line + 1},${diag.range.start.char + 1}) : ${diag.level} ${diag.code}: ${diag.message}`;
-    if (diag.level === "Error") logger.logError(message);
-    if (diag.level === "Warning") logger.logWarning(message);
-    if (diag.level === "Info") logger.logInfo(message);
+    if (diag.level === "Error")
+      logger.logExternalOutput(message, {
+        source: "childProcess",
+        level: "error",
+      });
+    if (diag.level === "Warning")
+      logger.logExternalOutput(message, {
+        source: "childProcess",
+        level: "warning",
+      });
+    if (diag.level === "Info")
+      logger.logExternalOutput(message, {
+        source: "childProcess",
+        level: "info",
+      });
   }
 }
